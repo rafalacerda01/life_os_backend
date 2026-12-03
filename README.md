@@ -1,33 +1,42 @@
-# Life OS · laboratório comercial sintético · Etapa 43
+# Life OS · laboratório comercial sintético
 
-Este workspace Git local é separado do aplicativo e do backend legado. As rotas são funções chamadas em processo, sem servidor publicado. Requer Node.js 24 com SQLite nativo. Nenhuma instalação de pacote é necessária.
+Executar com Node.js 24.
 
 ```powershell
 node --version
-npm test
+npm test -- --test-reporter=tap
 ```
 
-Os testes criam o próprio catálogo de compras fictícias, chaves ES256 em memória e, nos casos de durabilidade, um SQLite descartável. A fixture fecha a conexão e remove apenas os arquivos que criou. O laboratório não tem adapter Google real, provisionamento de credenciais ou configuração de deploy.
+O laboratório usa SQLite nativo, sem dependências de terceiros, e um dispatcher em processo. O checkout da Etapa 44 descende de `664283ffa3cc83dc4bc1a3b4813ca4a2751a8551`. Os 32 testes dessa referência foram preservados. Testes adicionais usam chaves em memória e bancos temporários descartáveis. Os testes criam processos independentes que partilham o mesmo arquivo SQLite e dados de fonte sintética coerentes.
 
-## Operações
+## Contratos
 
-| Contrato em processo | Resultado |
+| Método e caminho | Resultado |
 | --- | --- |
-| POST /commercial/lab/installations | Registra chave pública P-256 e devolve ID pseudônimo. Cadastro repetido da mesma chave mantém o vínculo. |
-| POST /commercial/lab/challenges | Desafio curto vinculado à instalação. |
-| POST /commercial/purchases/verify | Valida a prova local, lê a fonte sintética, confirma a compra e emite recibo quando elegível. |
-| POST /commercial/entitlement/refresh | Exige vínculo e reconsulta a fonte quando elegível. Antes de 48 horas, pode devolver o mesmo recibo válido. |
-| POST /commercial/purchases/restore | Exige prova da nova instalação e evidência de restauração disponível no adaptador sintético. A política de quantidade de instalações é apenas de teste. |
-| observeSyntheticEvent | Recebe fixture de evento fora do dispatcher público. Reconciliador relê a fonte e deduplica eventos. |
+| POST /commercial/lab/installations | Registra chave pública P-256. A mesma chave recupera seu ID opaco. |
+| POST /commercial/lab/challenges | Entrega nonce de dois minutos vinculado à instalação. |
+| POST /commercial/purchases/verify | Valida prova, consulta e confirma a compra sintética e emite recibo quando elegível. Novo vínculo de uma compra existente exige restauração. |
+| POST /commercial/entitlement/refresh | Verifica vínculo e estado. Um recibo anterior pode ser retornado dentro de 48 horas. Uma instalação substituída recebe a revisão da revogação. |
+| POST /commercial/purchases/restore | Exige prova do aparelho e autorização sintética de restauração. Retorna conflito quando a assinatura já tem três vínculos ativos. |
+| POST /commercial/installations/replace | Exige prova da nova chave e autorização sintética de uso único para trocar o vínculo indicado. Desativa o anterior e grava o novo na mesma transação. |
+| observeSyntheticEvent | Comando interno que relê a fonte e reconcilia duplicatas e revisões. |
 
-A assinatura da instalação cobre método, caminho, ID, desafio, idempotência e hash do corpo comercial selecionado. O desafio dura dois minutos e só inaugura uma operação. Repetições exatas, com prova válida, podem receber o mesmo resultado dentro da validade e enquanto a revisão seguir corrente. Uma tentativa transitória usa novo desafio. Um recibo substituído ou revogado não é reativado por repetir a requisição. O ledger transacional conserva compra, referência HMAC, identidade, revisão, vínculo e decisão pendente ou confirmada.
+A prova cobre método, rota, instalação, nonce, chave de idempotência e o digest do corpo comercial. A substituição inclui o vínculo escolhido no digest. Recibos não são estendidos por repetição. A resposta antiga perde autoridade após revogação ou substituição. Um nonce novo é necessário ao retomar uma operação transitória. O dispatcher admite somente campos definidos, limita o corpo a 8 KiB e usa um timeout para cada consulta à fonte.
 
-O recibo ES256 é fixado em emissor, público, produto, assinatura, chave e vínculo. Seu vencimento é a menor data entre emissão confirmada + 30 intervalos de 24 horas e validade comercial. O verificador aceita até o instante anterior ao vencimento. Revalidação oportunista tem intervalo de 48 h. Falha de fonte ou de emissão não estende recibos. O verificador pode receber uma revisão conhecida ou uma revogação já observada. Dispositivos offline ficam sujeitos ao vencimento local do último recibo válido.
+## Dados e concorrência
 
-SQLite conserva transações com restrições únicas, WAL e sincronização FULL. A confirmação na fonte simulada é idempotente e reobservada quando o resultado anterior foi ambíguo. Eventos não decidem o entitlement sem consulta à fonte. Sequência autoritativa monotônica é um contrato da simulação. A futura Google Play tem observações próprias, e a ordenação e reconciliação reais precisam de qualificação. O laboratório usa limites locais em memória e fila por referência em um único processo, com SQLite protegendo os pontos de commit e conflito. A suíte não valida distribuição de serviços.
+O limite de três vale por linhagem da assinatura mensal ou anual. As transações SQLite BEGIN IMMEDIATE, restrições únicas e gatilhos impedem um quarto vínculo. Uma troca não expulsa silenciosamente outros aparelhos. Reinstalação com nova chave segue restauração ou substituição. Uma redefinição do perfil pessoal é alheia à identidade comercial. IMEI, telefone, e-mail e conta on-line Life OS não integram o contrato.
 
-O payload de autorização e os logs não contêm purchase token, conteúdo pessoal, identificador do perfil local ou chave do banco do aplicativo. O armazenamento de teste conserva HMAC do token. Para produção, avaliar criptografia e retenção de tokens, persistência do segredo HMAC, custódia e rotação das chaves de emissão, restauração de backups e retenção de eventos. O cliente futuro deve usar tempo monotônico e estado protegido para impedir regressão após revisão conhecida, incluindo regras explícitas para reboot, restauração e relógio suspeito.
+A migração da Etapa 43 adiciona estado ativo ao vínculo, índice, configuração, janelas de limite e registro das autorizações de substituição consumidas. Ela preserva linhagem, recibos, desafios, eventos e operações pendentes. Um legado com mais de três vínculos exige conciliação explícita e a migração aborta sem escolher um aparelho. WAL e sincronização FULL permanecem. Há reabertura, rollback, recuperação após encerramento de processo e restauração com SQLite Online Backup.
 
-## Limites de uso
+Limites por instalação e eventos usam contadores SQLite compartilhados com janela de minuto. A proteção geral do dispatcher continua por processo. Processos da mesma bancada devem compartilhar relógio, fonte de compras coerente, histórico de chaves e configuração de HMAC. A impressão da chave de indexação fica no banco para rejeitar processos com outra configuração. Os testes modelam resposta de fonte com atraso, revisões monotônicas sintéticas e retenção de autoridade pelo SQLite. A garantia distribuída de produção depende do provedor, do controle de custos e de proteção global ainda não escolhidos.
 
-A decisão sobre quantidade de instalações, persistência de produção, custódia de chaves, orçamento, trilhas da Play e integração Android continua pendente. O teste de restauração representa autorização declarada pela Google simulada, sem vínculo de identidade física. Nenhum usuário real, identificador comercial real, tráfego para Google Play ou Firebase é necessário. Resultado positivo nesta bancada conserva NO-GO, rollout fechado e a autorização de dados reais bloqueada.
+## Recibos e custódia
+
+ES256 fixa algoritmo, emissor, público, versão, produto, plano, pacote, instalação, estado, revisão, ID do recibo e datas. O vencimento é o menor prazo entre a emissão confirmada mais 30 dias e a validade comercial. A revalidação tem intervalo de 48 horas. Falha, timeout e reprocessamento sem nova informação não prorrogam recibos. O keyset de laboratório vira a chave ativa no instante de corte e mantém a chave anterior verificável durante a janela máxima offline. Chaves públicas recuperadas podem verificar recibos vigentes. As privadas de teste existem somente no processo.
+
+Uma instalação substituída totalmente offline pode continuar usando um recibo já válido até o vencimento. Ao reencontrar a fonte, deve conservar o estado de revogação de maior revisão. O cliente futuro precisa de âncora temporal e relógio monotônico, regras de reboot e rollback, estado protegido contra restauração antiga e tratamento explícito de relógio suspeito. A versão atual não integra cliente Android comercial.
+
+Para futura persistência relacional, manter chaves de linhagem e referência únicas, requisitos de serialização de vínculos, leituras consistentes, idempotência de requisição, revisão monotônica, retenção de nonce e eventos, migração e restauração testada. No PostgreSQL seria necessário qualificar locks por linhagem e tratamento de deadlocks, mudanças na ordem de commit, filas concorrentes, backups e isolamento. A escolha do provedor permanece pendente. O índice HMAC pressupõe segredo estável e rotacionável. Se houver necessidade de reter tokens originais para Google Play, definir armazenamento cifrado, acesso mínimo, retenção e descarte. Testar custódia de chave de emissão, recuperação de segredo HMAC, backup do keyset, acesso e resposta a comprometimento antes de produção. [SQLite](https://www.sqlite.org/isolation.html) · [Node.js SQLite](https://nodejs.org/download/release/latest-v24.x/docs/api/sqlite.html)
+
+A autorização de restauração e troca comprova somente a capacidade da fonte simulada. A posse isolada de um token de compra não prova titularidade na Google Play. Permanecem pendentes a fonte real, a custódia definitiva, RTDN, a escolha de persistência, as políticas globais de abuso e a integração Android/Flutter. Produção e rollout permanecem fechados.

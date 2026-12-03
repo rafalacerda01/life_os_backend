@@ -83,6 +83,55 @@ export function createIssuer({ kid, privateKey }) {
   };
 }
 
+export class LabKeyset {
+  #keys = new Map();
+  #usedKids = new Set();
+  #mostRecent;
+
+  constructor(initial) {
+    this.#add(initial);
+  }
+
+  #add({ kid, privateKey, activatesAt }) {
+    if (!timestamp(activatesAt) || this.#usedKids.has(kid)) throw deny('KEY_ROTATION_INVALID', 400);
+    const issue = createIssuer({ kid, privateKey });
+    const entry = { issue, publicKey: createPublicKey(privateKey), activatesAt, retiresAt: Infinity };
+    this.#keys.set(kid, entry);
+    this.#usedKids.add(kid);
+    this.#mostRecent = entry;
+  }
+
+  rotate(next, { retainPreviousUntil }) {
+    const previous = this.#mostRecent;
+    if (next.activatesAt <= previous.activatesAt || !timestamp(retainPreviousUntil) ||
+        retainPreviousUntil < next.activatesAt + OFFLINE_MAX) {
+      throw deny('KEY_ROTATION_INVALID', 400);
+    }
+    this.#add(next);
+    previous.retiresAt = retainPreviousUntil;
+  }
+
+  issue(lineage, installation, now) {
+    const eligible = [...this.#keys.values()].findLast(
+      (entry) => now >= entry.activatesAt && now < entry.retiresAt,
+    );
+    if (!eligible) throw deny('ISSUER_UNAVAILABLE', 503, true);
+    return eligible.issue(lineage, installation, now);
+  }
+
+  verificationKeys(now) {
+    return new Map([...this.#keys].filter(([, entry]) => now >= entry.activatesAt && now < entry.retiresAt)
+      .map(([kid, entry]) => [kid, entry.publicKey]));
+  }
+
+  purgeRetired(now) {
+    if (!timestamp(now)) throw deny('KEY_ROTATION_INVALID', 400);
+    for (const [kid, entry] of this.#keys) {
+      if (now >= entry.retiresAt) this.#keys.delete(kid);
+    }
+  }
+}
+
 export function verifyAuthorization(token, { keys, installation, now, known }) {
   try {
     if (typeof token !== 'string' || token.length > 4096 || !timestamp(now)) throw new Error();

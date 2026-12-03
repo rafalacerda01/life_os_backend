@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
-import { ENTITLED, deny } from './domain.mjs';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { ENTITLED, MAX_ACTIVE_INSTALLATIONS, REFRESH_AFTER, deny } from './domain.mjs';
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS installations (
@@ -35,6 +35,29 @@ const SCHEMA = `
   ) STRICT;
 `;
 
+const MIGRATION = `
+  ALTER TABLE bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1));
+  CREATE INDEX bindings_active_by_lineage ON bindings (lineage_id) WHERE active=1;
+  CREATE TABLE rate_windows (
+    bucket TEXT NOT NULL, start INTEGER NOT NULL, hits INTEGER NOT NULL,
+    PRIMARY KEY (bucket, start)
+  ) STRICT;
+  CREATE TABLE lab_configuration (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+  CREATE TABLE replacement_grants (
+    id TEXT PRIMARY KEY, lineage_id TEXT NOT NULL REFERENCES lineages(id)
+  ) STRICT;
+  CREATE TRIGGER binding_capacity_insert BEFORE INSERT ON bindings
+  WHEN NEW.active=1
+   AND (SELECT count(*) FROM bindings WHERE lineage_id=NEW.lineage_id AND active=1
+        AND installation<>NEW.installation) >= 3
+  BEGIN SELECT RAISE(ABORT, 'LAB_INSTALLATION_LIMIT'); END;
+  CREATE TRIGGER binding_capacity_activate BEFORE UPDATE OF active ON bindings
+  WHEN NEW.active=1 AND OLD.active=0
+   AND (SELECT count(*) FROM bindings WHERE lineage_id=NEW.lineage_id AND active=1) >= 3
+  BEGIN SELECT RAISE(ABORT, 'LAB_INSTALLATION_LIMIT'); END;
+  PRAGMA user_version=2;
+`;
+
 export class SqliteRepository {
   #db;
 
@@ -43,13 +66,51 @@ export class SqliteRepository {
         (typeof filename !== 'string' || !/^commercial-lab[-A-Za-z0-9]*\.sqlite$/.test(path.basename(filename)))) {
       throw deny('LAB_DATABASE_PATH_REQUIRED');
     }
-    this.#db = new DatabaseSync(filename);
-    this.#db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=1500; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-    this.#db.exec(SCHEMA);
+    this.#db = new DatabaseSync(filename, { timeout: 1500 });
+    try {
+      this.#db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+      this.#transaction(() => {
+        const { user_version: version } = this.#one('PRAGMA user_version');
+        if (version === 2) return;
+        if (version !== 0) throw deny('LAB_DATABASE_VERSION_UNSUPPORTED', 503);
+        this.#db.exec(SCHEMA);
+        if (this.#one('SELECT 1 FROM bindings GROUP BY lineage_id HAVING count(*) > ?', MAX_ACTIVE_INSTALLATIONS)) {
+          throw deny('LAB_DATABASE_CAPACITY_RECONCILIATION_REQUIRED', 409);
+        }
+        this.#db.exec(MIGRATION);
+      });
+    } catch (error) {
+      this.#db.close();
+      throw error;
+    }
   }
 
   close() {
     this.#db.close();
+  }
+
+  saveBackup(destination) {
+    return backup(this.#db, destination);
+  }
+
+  verifyHashKey(fingerprint) {
+    return this.#transaction(() => {
+      this.#run("INSERT INTO lab_configuration VALUES ('purchase-index', ?) ON CONFLICT DO NOTHING", fingerprint);
+      if (this.#one("SELECT value FROM lab_configuration WHERE name='purchase-index'").value !== fingerprint) {
+        throw deny('LAB_PURCHASE_INDEX_KEY_MISMATCH', 503);
+      }
+    });
+  }
+
+  takeRate(bucket, now, maximum) {
+    const minute = Math.floor(now / 60_000);
+    const result = this.#one(`
+      INSERT INTO rate_windows VALUES (?, ?, 1)
+      ON CONFLICT(bucket, start) DO UPDATE SET hits=hits+1 WHERE hits<?
+      RETURNING hits
+    `, bucket, minute, maximum);
+    if (!result) throw deny('RATE_LIMITED', 429, true);
+    if (result.hits === 1) this.#run('DELETE FROM rate_windows WHERE start < ?', minute - 1);
   }
 
   #one(sql, ...params) {
@@ -102,7 +163,8 @@ export class SqliteRepository {
           const outcome = JSON.parse(previous.result);
           if (outcome.body?.authorization) {
             const known = this.lineage(outcome.body.entitlementId);
-            if (!known || !ENTITLED.has(known.state) || known.revision !== outcome.body.revision ||
+            const binding = this.binding(outcome.body.entitlementId, installation);
+            if (!known || !binding?.active || !ENTITLED.has(known.state) || known.revision !== outcome.body.revision ||
                 now >= outcome.body.offlineExpiresAt) throw deny('AUTHORIZATION_SUPERSEDED', 409);
           }
           if (previous.nonce !== nonce) this.#consumeNonce(installation, nonce, now);
@@ -197,22 +259,35 @@ export class SqliteRepository {
     if (changed.changes !== 1) throw deny('REQUEST_LOST_AUTHORITY', 409, true);
   }
 
-  complete(request, { ref, purchase, expectedEntitlement, mode, now, deviceLimit, issue, cached }) {
+  complete(request, { ref, purchase, expectedEntitlement, mode, now, deviceLimit, issue, cached, replacement, revoked }) {
     return this.#transaction(() => {
+      if (revoked) {
+        const current = this.lineage(revoked);
+        const binding = this.binding(revoked, request.installation);
+        if (!current || !binding || binding.active) throw deny('ENTITLEMENT_RECHECK', 409, true);
+        const outcome = {
+          status: 403,
+          body: { error: 'INSTALLATION_REVOKED', entitlementId: current.id, revision: current.revision },
+        };
+        this.#finish(request, outcome);
+        return outcome;
+      }
       if (cached) {
         const current = this.lineage(cached.body.entitlementId);
-        if (!current || current.revision !== cached.body.revision || !ENTITLED.has(current.state)) {
+        const binding = this.binding(cached.body.entitlementId, request.installation);
+        if (!current || !binding?.active || binding.receipt !== cached.body.authorization ||
+            current.revision !== cached.body.revision || !ENTITLED.has(current.state)) {
           throw deny('AUTHORIZATION_SUPERSEDED', 409);
         }
         this.#finish(request, cached);
         return cached;
       }
-      const lineage = this.#observe(ref, purchase);
+      let lineage = this.#observe(ref, purchase);
       if (expectedEntitlement && expectedEntitlement !== lineage.id) {
         throw deny('ENTITLEMENT_BINDING_REQUIRED', 403);
       }
       const old = this.binding(lineage.id, request.installation);
-      if (mode === 'refresh' && !old) throw deny('ENTITLEMENT_BINDING_REQUIRED', 403);
+      if (mode === 'refresh' && !old?.active) throw deny('ENTITLEMENT_RECHECK', 409, true);
       if (lineage.state === 'PENDING' || !ENTITLED.has(lineage.state) || lineage.commercial_expiry <= now) {
         const outcome = {
           status: lineage.state === 'PENDING' ? 202 : 409,
@@ -223,17 +298,35 @@ export class SqliteRepository {
       }
       if (!purchase.acknowledged) throw deny('ACKNOWLEDGEMENT_UNCONFIRMED', 503, true);
       if (old && now < old.issued) throw deny('COMMERCIAL_CLOCK_UNAVAILABLE', 503, true);
-      if (!old) {
-        const devices = this.#one('SELECT count(*) AS total FROM bindings WHERE lineage_id=?', lineage.id).total;
-        if (mode === 'verify' && devices !== 0) throw deny('RESTORE_REQUIRED', 409);
-        if (deviceLimit !== null && devices >= deviceLimit) throw deny('LAB_INSTALLATION_LIMIT', 409);
+      if (mode === 'replace') {
+        if (old?.active || replacement.target === request.installation) throw deny('REPLACEMENT_TARGET_INVALID', 409);
+        const granted = this.#run('INSERT INTO replacement_grants VALUES (?, ?) ON CONFLICT DO NOTHING',
+          replacement.grant, lineage.id);
+        if (granted.changes !== 1) throw deny('REPLACEMENT_GRANT_CONSUMED', 409);
+        const retired = this.#run('UPDATE bindings SET active=0 WHERE lineage_id=? AND installation=? AND active=1',
+          lineage.id, replacement.target);
+        if (retired.changes !== 1) throw deny('REPLACEMENT_TARGET_INVALID', 409);
+        this.#run('UPDATE lineages SET revision=revision+1 WHERE id=?', lineage.id);
+        lineage = this.lineage(lineage.id);
       }
-      const { token, claims } = issue(lineage);
-      this.#run(`
-        INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(lineage_id, installation) DO UPDATE SET issued=excluded.issued,
-         expiry=excluded.expiry, revision=excluded.revision, receipt=excluded.receipt
-      `, lineage.id, request.installation, claims.issuedAt, claims.offlineExpiresAt, claims.revision, token);
+      if (!old?.active) {
+        const devices = this.#one('SELECT count(*) AS total FROM bindings WHERE lineage_id=? AND active=1', lineage.id).total;
+        if (mode === 'verify' && devices !== 0) throw deny('RESTORE_REQUIRED', 409);
+        if (devices >= deviceLimit) throw deny('LAB_INSTALLATION_LIMIT', 409);
+      }
+      const reuse = old?.active && old.revision === lineage.revision && now < old.expiry &&
+        now < old.issued + REFRESH_AFTER;
+      const { token, claims } = reuse
+        ? { token: old.receipt, claims: { issuedAt: old.issued, offlineExpiresAt: old.expiry, revision: old.revision } }
+        : issue(lineage);
+      if (!reuse) {
+        this.#run(`
+          INSERT INTO bindings (lineage_id, installation, issued, expiry, revision, receipt, active)
+          VALUES (?, ?, ?, ?, ?, ?, 1)
+          ON CONFLICT(lineage_id, installation) DO UPDATE SET issued=excluded.issued,
+           expiry=excluded.expiry, revision=excluded.revision, receipt=excluded.receipt, active=1
+        `, lineage.id, request.installation, claims.issuedAt, claims.offlineExpiresAt, claims.revision, token);
+      }
       const outcome = {
         status: 200,
         body: {

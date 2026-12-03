@@ -3,6 +3,7 @@ import { createHash, createHmac } from 'node:crypto';
 export const HOUR = 3_600_000;
 export const OFFLINE_MAX = 30 * 24 * HOUR;
 export const REFRESH_AFTER = 48 * HOUR;
+export const MAX_ACTIVE_INSTALLATIONS = 3;
 export const PACKAGE = 'com.rafalacerda.lifeos';
 export const PRODUCT = 'lab.lifeos.premium';
 export const PLANS = Object.freeze({

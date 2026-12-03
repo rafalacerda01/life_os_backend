@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { deny } from './domain.mjs';
 
 export class SyntheticPlay {
@@ -5,6 +6,7 @@ export class SyntheticPlay {
   #lookup = new Map();
   #ack = new Map();
   #restore = new Map();
+  #replacements = new Map();
   #trace = { lookups: 0, acknowledgements: 0 };
   environment = 'SYNTHETIC';
 
@@ -28,6 +30,17 @@ export class SyntheticPlay {
   async canRestore(ref, fingerprint, signal) {
     signal.throwIfAborted();
     return this.#restore.get(ref)?.has(fingerprint) ?? false;
+  }
+
+  allowReplacement(ref, previousFingerprint, nextFingerprint) {
+    const grant = randomUUID();
+    this.#replacements.set(JSON.stringify([ref, previousFingerprint, nextFingerprint]), grant);
+    return grant;
+  }
+
+  async canReplace(ref, previousFingerprint, nextFingerprint, signal) {
+    signal.throwIfAborted();
+    return this.#replacements.get(JSON.stringify([ref, previousFingerprint, nextFingerprint]));
   }
 
   get counts() {
