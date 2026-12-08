@@ -58,6 +58,15 @@ const MIGRATION = `
   PRAGMA user_version=2;
 `;
 
+const ACK_MIGRATION = `
+  CREATE TABLE IF NOT EXISTS purchase_acknowledgements (
+    purchase_ref TEXT PRIMARY KEY, installation TEXT NOT NULL REFERENCES installations(id),
+    request_key TEXT NOT NULL, attempt TEXT NOT NULL, decision_at INTEGER NOT NULL,
+    hold_until INTEGER NOT NULL, source_revision INTEGER NOT NULL, state TEXT NOT NULL,
+    plan TEXT NOT NULL, commercial_expiry INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+`;
+
 export class SqliteRepository {
   #db;
 
@@ -71,13 +80,17 @@ export class SqliteRepository {
       this.#db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
       this.#transaction(() => {
         const { user_version: version } = this.#one('PRAGMA user_version');
-        if (version === 2) return;
+        if (version === 2) {
+          this.#db.exec(ACK_MIGRATION);
+          return;
+        }
         if (version !== 0) throw deny('LAB_DATABASE_VERSION_UNSUPPORTED', 503);
         this.#db.exec(SCHEMA);
         if (this.#one('SELECT 1 FROM bindings GROUP BY lineage_id HAVING count(*) > ?', MAX_ACTIVE_INSTALLATIONS)) {
           throw deny('LAB_DATABASE_CAPACITY_RECONCILIATION_REQUIRED', 409);
         }
         this.#db.exec(MIGRATION);
+        this.#db.exec(ACK_MIGRATION);
       });
     } catch (error) {
       this.#db.close();
@@ -213,6 +226,69 @@ export class SqliteRepository {
     return this.#one('SELECT * FROM purchase_refs WHERE ref=?', ref);
   }
 
+  prepareAcknowledgement(request, { ref, purchase, mode, replacement, now, deviceLimit }) {
+    this.#transaction(() => {
+      const operation = this.#one(
+        'SELECT * FROM requests WHERE installation=? AND request_key=?',
+        request.installation, request.idempotencyKey,
+      );
+      if (operation?.attempt !== request.attempt || operation.state !== 'pending' ||
+          operation.hold_until <= now) {
+        throw deny('REQUEST_LOST_AUTHORITY', 409, true);
+      }
+      if (!ENTITLED.has(purchase.state) || purchase.commercialExpiresAt <= now) {
+        throw deny('ENTITLEMENT_UNAVAILABLE', 409);
+      }
+      const current = this.purchaseReference(ref);
+      const prior = purchase.priorRef ? this.purchaseReference(purchase.priorRef) : null;
+      if (current?.retired || (prior?.retired && !current) || purchase.priorRef === ref ||
+          (current && prior && current.lineage_id !== prior.lineage_id)) {
+        throw deny('PURCHASE_LINEAGE_CONFLICT', 409);
+      }
+      const id = current?.lineage_id ?? prior?.lineage_id;
+      if (id) {
+        const lineage = this.lineage(id);
+        if (purchase.sourceRevision < lineage.source_revision ||
+            (purchase.sourceRevision === lineage.source_revision &&
+              (lineage.current_ref !== ref || lineage.state !== purchase.state ||
+               lineage.plan !== purchase.plan || lineage.commercial_expiry !== purchase.commercialExpiresAt))) {
+          throw deny('SOURCE_OBSERVATION_CONFLICT', 409, true);
+        }
+        const bound = this.binding(id, request.installation);
+        if (mode === 'replace') {
+          if (bound?.active || replacement.target === request.installation ||
+              !this.binding(id, replacement.target)?.active ||
+              this.#one('SELECT 1 FROM replacement_grants WHERE id=?', replacement.grant)) {
+            throw deny('REPLACEMENT_TARGET_INVALID', 409);
+          }
+        } else if (!bound?.active) {
+          const count = this.#one('SELECT count(*) AS total FROM bindings WHERE lineage_id=? AND active=1', id).total;
+          if (mode === 'verify' && count) throw deny('RESTORE_REQUIRED', 409);
+          if (count >= deviceLimit) throw deny('LAB_INSTALLATION_LIMIT', 409);
+        }
+      } else if (mode === 'replace') {
+        throw deny('REPLACEMENT_TARGET_INVALID', 409);
+      }
+      const lease = this.#one('SELECT * FROM purchase_acknowledgements WHERE purchase_ref=?', ref);
+      if (lease?.confirmed || (lease && lease.hold_until > now && lease.attempt !== request.attempt)) {
+        throw deny('ACKNOWLEDGEMENT_RECHECK', 409, true);
+      }
+      this.#run(`
+        INSERT INTO purchase_acknowledgements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        ON CONFLICT(purchase_ref) DO UPDATE SET installation=excluded.installation,
+          request_key=excluded.request_key, attempt=excluded.attempt, decision_at=excluded.decision_at,
+          hold_until=excluded.hold_until, source_revision=excluded.source_revision,
+          state=excluded.state, plan=excluded.plan, commercial_expiry=excluded.commercial_expiry
+      `, ref, request.installation, request.idempotencyKey, request.attempt, now,
+        operation.hold_until, purchase.sourceRevision, purchase.state, purchase.plan, purchase.commercialExpiresAt);
+    });
+  }
+
+  releaseAcknowledgement(request, ref) {
+    this.#run('UPDATE purchase_acknowledgements SET hold_until=0 WHERE purchase_ref=? AND attempt=? AND confirmed=0',
+      ref, request.attempt);
+  }
+
   #observe(ref, purchase) {
     const currentRef = this.purchaseReference(ref);
     if (currentRef?.retired) throw deny('PURCHASE_REFERENCE_SUPERSEDED', 409);
@@ -291,12 +367,15 @@ export class SqliteRepository {
       if (lineage.state === 'PENDING' || !ENTITLED.has(lineage.state) || lineage.commercial_expiry <= now) {
         const outcome = {
           status: lineage.state === 'PENDING' ? 202 : 409,
-          body: { status: lineage.state === 'PENDING' ? 'pending' : 'not_entitled', state: lineage.state },
+          body: { status: lineage.state === 'PENDING' ? 'pending' : 'not_entitled', state: lineage.state,
+            ...(mode === 'refresh' && lineage.state !== 'PENDING'
+              ? { entitlementId: lineage.id, revision: lineage.revision } : {}) },
         };
         this.#finish(request, outcome);
         return outcome;
       }
       if (!purchase.acknowledged) throw deny('ACKNOWLEDGEMENT_UNCONFIRMED', 503, true);
+      this.#run('UPDATE purchase_acknowledgements SET confirmed=1 WHERE purchase_ref=?', ref);
       if (old && now < old.issued) throw deny('COMMERCIAL_CLOCK_UNAVAILABLE', 503, true);
       if (mode === 'replace') {
         if (old?.active || replacement.target === request.installation) throw deny('REPLACEMENT_TARGET_INVALID', 409);

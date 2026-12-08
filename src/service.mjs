@@ -192,15 +192,26 @@ export class CommercialLab {
       if (!atom(grant)) throw deny('REPLACEMENT_NOT_CONFIRMED', 403);
       replacement = { target: replaceInstallation, grant };
     }
-    if (ENTITLED.has(purchase.state) && purchase.commercialExpiresAt > this.#clock() && !purchase.acknowledged) {
-      await this.#withinTimeout((signal) => this.#play.acknowledge(ref, signal));
-      purchase = checkedPurchase(await this.#withinTimeout((signal) => this.#play.read(ref, signal)));
+    const needsAcknowledgement = ENTITLED.has(purchase.state) &&
+      purchase.commercialExpiresAt > this.#clock() && !purchase.acknowledged;
+    if (needsAcknowledgement) {
+      this.#repo.prepareAcknowledgement(request, {
+        ref, purchase, mode, replacement, now: this.#clock(), deviceLimit: this.#deviceLimit,
+      });
     }
-    const now = this.#clock();
-    return this.#repo.complete(request, {
-      ref, purchase, expectedEntitlement, mode, now, deviceLimit: this.#deviceLimit, replacement,
-      issue: (lineage) => this.#issue(lineage, installation.fingerprint, now),
-    });
+    try {
+      if (needsAcknowledgement) {
+        await this.#withinTimeout((signal) => this.#play.acknowledge(ref, signal));
+        purchase = checkedPurchase(await this.#withinTimeout((signal) => this.#play.read(ref, signal)));
+      }
+      const now = this.#clock();
+      return this.#repo.complete(request, {
+        ref, purchase, expectedEntitlement, mode, now, deviceLimit: this.#deviceLimit, replacement,
+        issue: (lineage) => this.#issue(lineage, installation.fingerprint, now),
+      });
+    } finally {
+      if (needsAcknowledgement) this.#repo.releaseAcknowledgement(request, ref);
+    }
   }
 
   async observeSyntheticEvent({ id, purchaseToken }) {
