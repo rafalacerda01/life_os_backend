@@ -5,7 +5,7 @@ import { COMMERCIAL_WRITER_LOCK } from './postgres-repository.mjs';
 import { deny } from './domain.mjs';
 
 const MIGRATION_LOCK = 45004;
-const migrations = ['001-commercial.sql', '002-recovery-control.sql'];
+const migrations = ['001-commercial.sql', '002-recovery-control.sql', '003-decision-authority.sql'];
 
 export async function migrateCommercial(pool, { environment, generation }) {
   const identity = commercialIdentity(environment, generation);
@@ -73,6 +73,7 @@ export async function grantCommercialRuntime(pool, role) {
     }
     await client.query('GRANT USAGE ON SCHEMA lifeos_commercial TO ' + role);
     await client.query('GRANT SELECT ON runtime_control TO ' + role);
+    await client.query('GRANT SELECT, INSERT ON authority_transactions TO ' + role);
     await client.query('GRANT SELECT, INSERT ON installations, events, replacement_grants, lab_configuration TO ' + role);
     await client.query('GRANT SELECT, INSERT, UPDATE ON lineages, purchase_refs, bindings, requests, purchase_acknowledgements TO ' + role);
     await client.query('GRANT SELECT, INSERT, UPDATE, DELETE ON nonces, rate_windows TO ' + role);

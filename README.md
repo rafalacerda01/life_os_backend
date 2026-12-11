@@ -41,6 +41,28 @@ Uma instalação substituída totalmente offline pode continuar usando um recibo
 
 `createConfiguredRepository` fornece a persistência PostgreSQL explicitamente, sem fallback. O serviço sintético e o adaptador SQLite continuam disponíveis. A opção PostgreSQL usa um pool pequeno, TLS com certificado e hostname verificados, transações curtas e lock transacional de escrita no banco. Requisições externas, como a consulta à origem comercial, acontecem fora desse lock. A capacidade distribuída do pool e a contenção de escrita ainda exigem medição. [SQLite](https://www.sqlite.org/isolation.html) · [Node.js SQLite](https://nodejs.org/download/release/latest-v24.x/docs/api/sqlite.html)
 
+### Autoridade de decisão
+
+O PostgreSQL configurado exige `LIFE_OS_AUTHORITY_INSTANCE`, `LIFE_OS_AUTHORITY_JOURNAL`,
+`LIFE_OS_AUTHORITY_WITNESS`, `LIFE_OS_AUTHORITY_LOCK`, `LIFE_OS_AUTHORITY_JOURNAL_KEY` e
+`LIFE_OS_AUTHORITY_WITNESS_KEY`. Os caminhos são absolutos. As chaves de HMAC têm 32 bytes cada, independentes,
+fornecidas em hexadecimal pela custódia. O operador inicializa o diário e a testemunha exclusivamente a partir
+da projeção identificada enquanto o banco está fechado. A autoridade de laboratório aceita os ambientes
+`synthetic` e `homologation`. O procedimento de reabertura controlada aceita somente uma fixture `synthetic`.
+
+O lock de testemunha coordena processos cooperantes durante uma operação autenticada. Cada mutação comercial
+com efeito na projeção registra intenções autenticadas e, no mesmo commit dos efeitos PostgreSQL, uma marca
+do digest da intenção. Em caso de commit ambíguo, outro processo verifica a marca e o estado íntegro antes de
+confirmar ou abortar no diário. A assinatura ocorre depois da confirmação independente. Nonces, respostas,
+comprovantes e tokens Play brutos ficam fora do diário. Vincular a implantação à geração e à instância da
+autoridade, com migração e emissão separadas.
+
+O mecanismo atualmente qualificado usa PostgreSQL e armazenamento SQLite durável com dois processos no
+mesmo host. A fronteira independente contra perda física, capacidade sustentada e coordenação entre hosts
+continuam pendentes. A bancada limita cada tabela projetada a 5.000 registros e o diário a 20.000 entradas,
+falhando de modo conservador no limite. Prever uma autoridade compartilhada e uma estratégia de compactação
+qualificada antes de operação distribuída.
+
 | Variável | Identidade |
 | --- | --- |
 | `LIFE_OS_COMMERCIAL_PERSISTENCE=postgresql` | Serviço comercial |

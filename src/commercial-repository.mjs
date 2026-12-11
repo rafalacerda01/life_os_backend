@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ENTITLED, REFRESH_AFTER, deny } from './domain.mjs';
+import { ENTITLED, OFFLINE_MAX, REFRESH_AFTER, deny } from './domain.mjs';
 
 // A generator describes one short database operation. The SQLite driver runs it
 // synchronously, and PostgreSQL waits for each statement on one checked-out client.
@@ -24,7 +24,7 @@ export class CommercialRepository {
       if ((yield this.#one("SELECT value FROM lab_configuration WHERE name='purchase-index'")).value !== fingerprint) {
         throw deny('LAB_PURCHASE_INDEX_KEY_MISMATCH', 503);
       }
-    }.bind(this));
+    }.bind(this),'index-key');
   }
 
   takeRate(bucket, now, maximum) {
@@ -51,7 +51,7 @@ export class CommercialRepository {
       (yield this.#run('INSERT INTO installations VALUES (?, ?, ?) ON CONFLICT(fingerprint) DO NOTHING',
         randomUUID(), fingerprint, canonical));
       return (yield this.#one('SELECT id FROM installations WHERE fingerprint=?', fingerprint)).id;
-    }.bind(this));
+    }.bind(this),'installation-register');
   }
 
   challenge(installation, now, expires) {
@@ -85,15 +85,16 @@ export class CommercialRepository {
           throw deny('REQUEST_IN_PROGRESS', 409, true);
         }
       }
+      const staged = previous?.result && previous.state !== 'complete' ? JSON.parse(previous.result).staged : null;
       yield* this.#consumeNonce(installation, nonce, now);
       const attempt = randomUUID();
       (yield this.#run(`
         INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL)
         ON CONFLICT(installation, request_key) DO UPDATE SET
           attempt=excluded.attempt, hold_until=excluded.hold_until, nonce=excluded.nonce,
-          state='pending', result=NULL
+          state='pending', result=requests.result
       `, installation, idempotencyKey, inputHash, attempt, holdUntil, nonce));
-      return { attempt, installation, idempotencyKey };
+      return { attempt, installation, idempotencyKey, ...(staged ? { staged } : {}) };
     }.bind(this));
   }
 
@@ -106,10 +107,14 @@ export class CommercialRepository {
 
   fail(request, result, retryable) {
     return this.#driver.transaction(function* () {
+      const prior = retryable && this.#driver.deferredIssuance ? (yield this.#one(
+        'SELECT result FROM requests WHERE installation=? AND request_key=? AND attempt=?',
+        request.installation,request.idempotencyKey,request.attempt)) : null;
+      const content = prior?.result && JSON.parse(prior.result).staged ? prior.result : JSON.stringify(result);
       (yield this.#run(`
         UPDATE requests SET state=?, result=? WHERE installation=? AND request_key=?
          AND attempt=? AND state='pending'
-      `, retryable ? 'retry' : 'complete', JSON.stringify(result),
+      `, retryable ? 'retry' : 'complete', content,
       request.installation, request.idempotencyKey, request.attempt));
     }.bind(this));
   }
@@ -187,14 +192,14 @@ export class CommercialRepository {
           state=excluded.state, plan=excluded.plan, commercial_expiry=excluded.commercial_expiry
       `, ref, request.installation, request.idempotencyKey, request.attempt, now,
         operation.hold_until, purchase.sourceRevision, purchase.state, purchase.plan, purchase.commercialExpiresAt));
-    }.bind(this));
+    }.bind(this),'acknowledgement-intent');
   }
 
   releaseAcknowledgement(request, ref) {
     return this.#driver.transaction(function* () {
       (yield this.#run('UPDATE purchase_acknowledgements SET hold_until=0 WHERE purchase_ref=? AND attempt=? AND confirmed=0',
         ref, request.attempt));
-    }.bind(this));
+    }.bind(this),'acknowledgement-release');
   }
 
   *#observe(ref, purchase) {
@@ -244,7 +249,7 @@ export class CommercialRepository {
   }
 
   complete(request, { ref, purchase, expectedEntitlement, mode, now, deviceLimit, issue, cached, replacement, revoked }) {
-    return this.#driver.transaction(function* () {
+    const decision = this.#driver.transaction(function* () {
       if (revoked) {
         const current = (yield this.#one('SELECT * FROM lineages WHERE id=?', revoked));
         const binding = (yield this.#one('SELECT * FROM bindings WHERE lineage_id=? AND installation=?', revoked, request.installation));
@@ -301,11 +306,14 @@ export class CommercialRepository {
         if (mode === 'verify' && devices !== 0) throw deny('RESTORE_REQUIRED', 409);
         if (devices >= deviceLimit) throw deny('LAB_INSTALLATION_LIMIT', 409);
       }
-      const reuse = old?.active && old.revision === lineage.revision && now < old.expiry &&
+      const reuse = old?.active && old.receipt && old.revision === lineage.revision && now < old.expiry &&
         now < old.issued + REFRESH_AFTER;
       const { token, claims } = reuse
         ? { token: old.receipt, claims: { issuedAt: old.issued, offlineExpiresAt: old.expiry, revision: old.revision } }
-        : issue(lineage);
+        : this.#driver.deferredIssuance ? {
+          token:'', claims:{issuedAt:now, offlineExpiresAt:Math.min(now+OFFLINE_MAX,lineage.commercial_expiry),
+            revision:lineage.revision},
+        } : issue(lineage);
       if (!reuse) {
         (yield this.#run(`
           INSERT INTO bindings (lineage_id, installation, issued, expiry, revision, receipt, active)
@@ -313,6 +321,15 @@ export class CommercialRepository {
           ON CONFLICT(lineage_id, installation) DO UPDATE SET issued=excluded.issued,
            expiry=excluded.expiry, revision=excluded.revision, receipt=excluded.receipt, active=1
         `, lineage.id, request.installation, claims.issuedAt, claims.offlineExpiresAt, claims.revision, token));
+      }
+      if (!reuse && this.#driver.deferredIssuance) {
+        const staged = {entitlementId:lineage.id, ref, issuedAt:claims.issuedAt,
+          expiry:claims.offlineExpiresAt, revision:claims.revision};
+        const changed = (yield this.#run('UPDATE requests SET result=? WHERE installation=? AND request_key=? ' +
+          "AND attempt=? AND state='pending'", JSON.stringify({staged}), request.installation, request.idempotencyKey,
+          request.attempt));
+        if (changed.changes!==1) throw deny('REQUEST_LOST_AUTHORITY',409,true);
+        return { staged };
       }
       const outcome = {
         status: 200,
@@ -322,6 +339,45 @@ export class CommercialRepository {
         },
       };
       yield* this.#finish(request, outcome);
+      return outcome;
+    }.bind(this),mode ?? 'receipt-response');
+    if (!this.#driver.deferredIssuance) return decision;
+    return decision.then((outcome)=>outcome.staged ? this.materialize(request,outcome.staged,now,issue) : outcome);
+  }
+
+  materialize(request, staged, now, issue) {
+    if (!this.#driver.deferredIssuance) throw deny('COMMERCIAL_AUTHORITY_FENCED',503,true);
+    return this.#driver.transaction(function* () {
+      const known = (yield this.#one('SELECT * FROM requests WHERE installation=? AND request_key=?',
+        request.installation, request.idempotencyKey));
+      const lineage = (yield this.#one('SELECT * FROM lineages WHERE id=?',staged.entitlementId));
+      const binding = (yield this.#one('SELECT * FROM bindings WHERE lineage_id=? AND installation=?',
+        staged.entitlementId,request.installation));
+      if (known?.state!=='pending' || known.attempt!==request.attempt || known.hold_until<=now ||
+          JSON.stringify(JSON.parse(known.result ?? '{}').staged)!==JSON.stringify(staged) || !lineage ||
+          lineage.current_ref!==staged.ref || !ENTITLED.has(lineage.state) || lineage.revision!==staged.revision ||
+          !binding?.active || binding.revision!==staged.revision || binding.issued!==staged.issuedAt ||
+          binding.expiry!==staged.expiry || now<staged.issuedAt || now>=staged.expiry) {
+        throw deny('AUTHORIZATION_SUPERSEDED',409);
+      }
+      this.#driver.assertIssuance();
+      let signed;
+      try {
+        signed = binding.receipt ? {token:binding.receipt,claims:{revision:staged.revision,
+          issuedAt:staged.issuedAt,offlineExpiresAt:staged.expiry}} : issue(lineage,staged.issuedAt);
+      } catch {
+        throw deny('ISSUER_UNAVAILABLE',503,true);
+      }
+      if (signed.claims.revision!==staged.revision || signed.claims.issuedAt!==staged.issuedAt ||
+          signed.claims.offlineExpiresAt!==staged.expiry || !signed.token) throw deny('ISSUER_CONFIGURATION_INVALID',503);
+      if (!binding.receipt) {
+        yield this.#run('UPDATE bindings SET receipt=? WHERE lineage_id=? AND installation=?',
+          signed.token,staged.entitlementId,request.installation);
+      }
+      const outcome = {status:200,body:{status:'authorized',authorization:signed.token,
+        entitlementId:staged.entitlementId,revision:staged.revision,issuedAt:staged.issuedAt,
+        offlineExpiresAt:staged.expiry}};
+      yield* this.#finish(request,outcome);
       return outcome;
     }.bind(this));
   }
@@ -346,6 +402,6 @@ export class CommercialRepository {
       const outcome = { status: obsolete ? 'ignored_older' : 'observed', revision: reconciled.revision };
       (yield this.#run('INSERT INTO events VALUES (?, ?, ?)', id, ref, JSON.stringify(outcome)));
       return outcome;
-    }.bind(this));
+    }.bind(this),'provider-event');
   }
 }

@@ -71,7 +71,7 @@ export class CommercialLab {
     this.#deviceLimit = syntheticDeviceLimit ?? MAX_ACTIVE_INSTALLATIONS;
     this.#timeoutMs = timeoutMs;
     this.#log = log;
-    this.#initializeRepository();
+    if (!this.#repo.guardedAuthority) this.#initializeRepository();
   }
 
   #limitAndAudit(path, method) {
@@ -83,17 +83,19 @@ export class CommercialLab {
   async dispatch({ method, path, body }) {
     let result;
     try {
-      await this.#verifyRepository();
-      this.#limitAndAudit(path, method);
-      if (typeof body !== 'string' && !Buffer.isBuffer(body)) throw deny('BODY_INVALID');
-      if (Buffer.byteLength(body) > REQUEST_LIMIT) throw deny('BODY_TOO_LARGE', 413);
-      let input;
-      try {
-        input = JSON.parse(body);
-      } catch {
-        throw deny('BODY_INVALID');
-      }
-      result = await this.#handle(path, input);
+      result = await this.#withAuthority(async () => {
+        await this.#verifyRepository();
+        this.#limitAndAudit(path, method);
+        if (typeof body !== 'string' && !Buffer.isBuffer(body)) throw deny('BODY_INVALID');
+        if (Buffer.byteLength(body) > REQUEST_LIMIT) throw deny('BODY_TOO_LARGE', 413);
+        let input;
+        try {
+          input = JSON.parse(body);
+        } catch {
+          throw deny('BODY_INVALID');
+        }
+        return this.#handle(path, input);
+      });
     } catch (error) {
       result = responseError(publicError(error));
     }
@@ -143,6 +145,8 @@ export class CommercialLab {
     });
     if (request.replay) return request.outcome;
     try {
+      if (request.staged) return await this.#repo.materialize(request,request.staged,this.#clock(),
+        (lineage, issuedAt)=>this.#issue(lineage,installation.fingerprint,issuedAt));
       const route = { [VERIFY]: 'verify', [RESTORE]: 'restore', [REFRESH]: 'refresh', [REPLACE]: 'replace' }[path];
       if (route === 'refresh') {
         const context = await this.#repo.lineage(input.entitlementId);
@@ -168,7 +172,7 @@ export class CommercialLab {
     if (!latest || !binding || latest.current_ref !== currentRef) throw deny('ENTITLEMENT_RECHECK', 409, true);
     if (!binding.active) return this.#repo.complete(request, { revoked: id });
     const now = this.#clock();
-    if (ENTITLED.has(latest.state) && binding.revision === latest.revision &&
+    if (ENTITLED.has(latest.state) && binding.receipt && binding.revision === latest.revision &&
         now < binding.expiry && now < binding.issued + REFRESH_AFTER) {
       const cached = response(200, {
         status: 'unchanged', authorization: binding.receipt, entitlementId: id,
@@ -209,7 +213,7 @@ export class CommercialLab {
       const now = this.#clock();
       return await this.#repo.complete(request, {
         ref, purchase, expectedEntitlement, mode, now, deviceLimit: this.#deviceLimit, replacement,
-        issue: (lineage) => this.#issue(lineage, installation.fingerprint, now),
+        issue: (lineage, issuedAt = now) => this.#issue(lineage, installation.fingerprint, issuedAt),
       });
     } finally {
       if (needsAcknowledgement) await this.#repo.releaseAcknowledgement(request, ref);
@@ -217,19 +221,25 @@ export class CommercialLab {
   }
 
   async observeSyntheticEvent({ id, purchaseToken }) {
-    await this.#verifyRepository();
-    if (!atom(id)) throw deny('EVENT_INVALID');
-    await this.#repo.takeRate('lab-events', this.#clock(), 64);
-    const ref = purchaseIndex(this.#hashKey, purchaseToken);
-    return this.#serialized(ref, async () => {
-      const prior = await this.#repo.event(id);
-      if (prior) {
-        if (prior.purchase_ref !== ref) throw deny('EVENT_ID_CONFLICT', 409);
-        return JSON.parse(prior.result);
-      }
-      const purchase = checkedPurchase(await this.#withinTimeout((signal) => this.#play.read(ref, signal)));
-      return this.#repo.observeEvent(id, ref, purchase);
+    return this.#withAuthority(async () => {
+      await this.#verifyRepository();
+      if (!atom(id)) throw deny('EVENT_INVALID');
+      await this.#repo.takeRate('lab-events', this.#clock(), 64);
+      const ref = purchaseIndex(this.#hashKey, purchaseToken);
+      return this.#serialized(ref, async () => {
+        const prior = await this.#repo.event(id);
+        if (prior) {
+          if (prior.purchase_ref !== ref) throw deny('EVENT_ID_CONFLICT', 409);
+          return JSON.parse(prior.result);
+        }
+        const purchase = checkedPurchase(await this.#withinTimeout((signal) => this.#play.read(ref, signal)));
+        return this.#repo.observeEvent(id, ref, purchase);
+      });
     });
+  }
+
+  #withAuthority(action) {
+    return this.#repo.withAuthority ? this.#repo.withAuthority(action) : action();
   }
 
   async #verifyRepository() {

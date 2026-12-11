@@ -110,7 +110,7 @@ test('PostgreSQL local TLS, commercial contract, and isolated recovery', {
 
   await t.test('migration identity, repeatability, roles and recovery-first initialization', async () => {
     const [one, two] = await Promise.all([migrateCommercial(primary, identity), migrateCommercial(pool(primaryDb), identity)]);
-    assert.deepEqual([one.applied.length, two.applied.length].sort(), [0, 2]);
+    assert.deepEqual([one.applied.length, two.applied.length].sort(), [0, 3]);
     for (const result of [one, two]) assert.equal(result.mode, 'recovery');
     await assert.rejects(migrateCommercial(primary, { ...identity, environment: 'production' }),
       { code: 'COMMERCIAL_MIGRATION_IDENTITY_MISMATCH' });
