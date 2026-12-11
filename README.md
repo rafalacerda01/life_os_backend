@@ -7,7 +7,7 @@ node --version
 npm test -- --test-reporter=tap
 ```
 
-O laboratório usa SQLite nativo, sem dependências de terceiros, e um dispatcher em processo. O checkout da Etapa 44 descende de `664283ffa3cc83dc4bc1a3b4813ca4a2751a8551`. Os 32 testes dessa referência foram preservados. Testes adicionais usam chaves em memória e bancos temporários descartáveis. Os testes criam processos independentes que partilham o mesmo arquivo SQLite e dados de fonte sintética coerentes.
+O laboratório usa SQLite nativo por padrão e um dispatcher em processo. O checkout da Etapa 44 descende de `664283ffa3cc83dc4bc1a3b4813ca4a2751a8551`. Os 32 testes dessa referência foram preservados. Testes adicionais usam chaves em memória e bancos temporários descartáveis. Os testes criam processos independentes que partilham o mesmo arquivo SQLite e dados de fonte sintética coerentes. O adaptador PostgreSQL usa o driver `pg`.
 
 ## Contratos
 
@@ -37,6 +37,22 @@ ES256 fixa algoritmo, emissor, público, versão, produto, plano, pacote, instal
 
 Uma instalação substituída totalmente offline pode continuar usando um recibo já válido até o vencimento. Ao reencontrar a fonte, deve conservar o estado de revogação de maior revisão. O cliente futuro precisa de âncora temporal e relógio monotônico, regras de reboot e rollback, estado protegido contra restauração antiga e tratamento explícito de relógio suspeito. A versão atual não integra cliente Android comercial.
 
-Para futura persistência relacional, manter chaves de linhagem e referência únicas, requisitos de serialização de vínculos, leituras consistentes, idempotência de requisição, revisão monotônica, retenção de nonce e eventos, migração e restauração testada. No PostgreSQL seria necessário qualificar locks por linhagem e tratamento de deadlocks, mudanças na ordem de commit, filas concorrentes, backups e isolamento. A escolha do provedor permanece pendente. O índice HMAC pressupõe segredo estável e rotacionável. Se houver necessidade de reter tokens originais para Google Play, definir armazenamento cifrado, acesso mínimo, retenção e descarte. Testar custódia de chave de emissão, recuperação de segredo HMAC, backup do keyset, acesso e resposta a comprometimento antes de produção. [SQLite](https://www.sqlite.org/isolation.html) · [Node.js SQLite](https://nodejs.org/download/release/latest-v24.x/docs/api/sqlite.html)
+## PostgreSQL
 
-A autorização de restauração e troca comprova somente a capacidade da fonte simulada. A posse isolada de um token de compra não prova titularidade na Google Play. Permanecem pendentes a fonte real, a custódia definitiva, RTDN, a escolha de persistência, as políticas globais de abuso e a integração Android/Flutter. Produção e rollout permanecem fechados.
+`createConfiguredRepository` fornece a persistência PostgreSQL explicitamente, sem fallback. O serviço sintético e o adaptador SQLite continuam disponíveis. A opção PostgreSQL usa um pool pequeno, TLS com certificado e hostname verificados, transações curtas e lock transacional de escrita no banco. Requisições externas, como a consulta à origem comercial, acontecem fora desse lock. A capacidade distribuída do pool e a contenção de escrita ainda exigem medição. [SQLite](https://www.sqlite.org/isolation.html) · [Node.js SQLite](https://nodejs.org/download/release/latest-v24.x/docs/api/sqlite.html)
+
+| Variável | Identidade |
+| --- | --- |
+| `LIFE_OS_COMMERCIAL_PERSISTENCE=postgresql` | Serviço comercial |
+| `LIFE_OS_COMMERCIAL_ENVIRONMENT` | `synthetic`, `homologation` ou `production`, conforme ambiente |
+| `LIFE_OS_COMMERCIAL_GENERATION` | UUID independente do arquivo restaurado |
+| `LIFE_OS_COMMERCIAL_DATABASE_URL` | Papel de runtime, endpoint de pool do ambiente, TLS completo |
+| `LIFE_OS_COMMERCIAL_POOL_MAX` | Máximo por processo, padrão 3 |
+| `LIFE_OS_COMMERCIAL_MIGRATION_URL` | Papel de migração, endpoint direto, fora do runtime |
+| `LIFE_OS_COMMERCIAL_RUNTIME_ROLE` | Papel PostgreSQL preexistente, opcional para aplicar os grants |
+
+Com as variáveis de migração configuradas para um banco autorizado, `npm run commercial:migrate` aplica as migrações e verifica seu histórico. A inicialização cria o controle de emissão fechado. Abrir a emissão exige um procedimento operacional separado, com identidade, período recuperado e autoridade comercial verificados. O papel de runtime não pode abrir esse controle nem aplicar DDL. A proteção de geração mantém nonces e respostas antigas fora do alcance após restauração.
+
+O índice HMAC pressupõe segredo estável e rotacionável. Se houver necessidade de reter tokens originais para Google Play, definir armazenamento cifrado, acesso mínimo e retenção. Testar a custódia da emissão, a recuperação do HMAC e do keyset e a resposta a comprometimento antes de produção.
+
+A autorização de restauração e troca comprova somente a capacidade da fonte simulada. A posse isolada de um token de compra não prova titularidade na Google Play. Permanecem pendentes a fonte real, a custódia definitiva, a entrega RTDN real, a operação PostgreSQL distribuída e as políticas globais de abuso. Produção e rollout permanecem fechados.

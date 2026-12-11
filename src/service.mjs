@@ -41,6 +41,7 @@ class WindowLimit {
 
 export class CommercialLab {
   #repo;
+  #initialized;
   #play;
   #issue;
   #clock;
@@ -63,7 +64,6 @@ export class CommercialLab {
       throw deny('LAB_CONFIGURATION_REQUIRED', 500);
     }
     this.#repo = repository;
-    this.#repo.verifyHashKey(sha256(purchaseHashKey));
     this.#play = play;
     this.#issue = issue;
     this.#clock = clock;
@@ -71,6 +71,7 @@ export class CommercialLab {
     this.#deviceLimit = syntheticDeviceLimit ?? MAX_ACTIVE_INSTALLATIONS;
     this.#timeoutMs = timeoutMs;
     this.#log = log;
+    this.#initializeRepository();
   }
 
   #limitAndAudit(path, method) {
@@ -82,6 +83,7 @@ export class CommercialLab {
   async dispatch({ method, path, body }) {
     let result;
     try {
+      await this.#verifyRepository();
       this.#limitAndAudit(path, method);
       if (typeof body !== 'string' && !Buffer.isBuffer(body)) throw deny('BODY_INVALID');
       if (Buffer.byteLength(body) > REQUEST_LIMIT) throw deny('BODY_TOO_LARGE', 413);
@@ -107,15 +109,15 @@ export class CommercialLab {
   async #handle(path, input) {
     if (path === REGISTER) {
       if (!exactKeys(input, ['publicKey'])) throw deny('INPUT_SCHEMA_INVALID');
-      return response(201, { installationId: this.#repo.register(readInstallationKey(input.publicKey)) });
+      return response(201, { installationId: await this.#repo.register(readInstallationKey(input.publicKey)) });
     }
     if (path === CHALLENGE) {
       if (!exactKeys(input, ['installationId']) || !atom(input.installationId)) throw deny('INPUT_SCHEMA_INVALID');
-      if (!this.#repo.installation(input.installationId)) throw deny('INSTALLATION_UNKNOWN', 401);
+      if (!await this.#repo.installation(input.installationId)) throw deny('INSTALLATION_UNKNOWN', 401);
       const now = this.#clock();
-      this.#repo.takeRate('challenge:' + input.installationId, now, 32);
+      await this.#repo.takeRate('challenge:' + input.installationId, now, 32);
       const expires = now + NONCE_TTL;
-      return response(200, { nonce: this.#repo.challenge(input.installationId, now, expires), expires });
+      return response(200, { nonce: await this.#repo.challenge(input.installationId, now, expires), expires });
     }
     const payloadKey = path === REFRESH ? 'entitlementId' : 'purchaseToken';
     const fields = ['installationId', 'nonce', 'idempotencyKey', 'proof', payloadKey];
@@ -126,7 +128,7 @@ export class CommercialLab {
         !atom(input[payloadKey]) || typeof input.proof !== 'string' || input.proof.length !== 86) {
       throw deny('INPUT_SCHEMA_INVALID');
     }
-    const installation = this.#repo.installation(input.installationId);
+    const installation = await this.#repo.installation(input.installationId);
     const inputHash = contractHash(path, input);
     if (!installation || !validProof(
       readInstallationKey(JSON.parse(installation.public_jwk)).key,
@@ -134,8 +136,8 @@ export class CommercialLab {
       input.proof,
     )) throw deny('INSTALLATION_PROOF_INVALID', 401);
     const now = this.#clock();
-    this.#repo.takeRate('request:' + installation.id, now, 28);
-    const request = this.#repo.reserve({
+    await this.#repo.takeRate('request:' + installation.id, now, 28);
+    const request = await this.#repo.reserve({
       installation: installation.id, idempotencyKey: input.idempotencyKey,
       nonce: input.nonce, inputHash, now, holdUntil: now + REQUEST_HOLD,
     });
@@ -143,8 +145,8 @@ export class CommercialLab {
     try {
       const route = { [VERIFY]: 'verify', [RESTORE]: 'restore', [REFRESH]: 'refresh', [REPLACE]: 'replace' }[path];
       if (route === 'refresh') {
-        const context = this.#repo.lineage(input.entitlementId);
-        if (!context || !this.#repo.binding(context.id, installation.id)) {
+        const context = await this.#repo.lineage(input.entitlementId);
+        if (!context || !await this.#repo.binding(context.id, installation.id)) {
           throw deny('ENTITLEMENT_BINDING_REQUIRED', 403);
         }
         return await this.#serialized(context.current_ref, () =>
@@ -155,14 +157,14 @@ export class CommercialLab {
         this.#qualify(request, route, ref, installation, undefined, input.replaceInstallationId));
     } catch (error) {
       const safe = publicError(error);
-      this.#repo.fail(request, responseError(safe), safe.retryable);
+      await this.#repo.fail(request, responseError(safe), safe.retryable);
       throw safe;
     }
   }
 
   async #refresh(request, id, installation, currentRef) {
-    const latest = this.#repo.lineage(id);
-    const binding = this.#repo.binding(id, installation.id);
+    const latest = await this.#repo.lineage(id);
+    const binding = await this.#repo.binding(id, installation.id);
     if (!latest || !binding || latest.current_ref !== currentRef) throw deny('ENTITLEMENT_RECHECK', 409, true);
     if (!binding.active) return this.#repo.complete(request, { revoked: id });
     const now = this.#clock();
@@ -178,14 +180,14 @@ export class CommercialLab {
   }
 
   async #qualify(request, mode, ref, installation, expectedEntitlement, replaceInstallation) {
-    if (this.#repo.purchaseReference(ref)?.retired) throw deny('PURCHASE_REFERENCE_SUPERSEDED', 409);
+    if ((await this.#repo.purchaseReference(ref))?.retired) throw deny('PURCHASE_REFERENCE_SUPERSEDED', 409);
     let purchase = checkedPurchase(await this.#withinTimeout((signal) => this.#play.read(ref, signal)));
     if (mode === 'restore' && !await this.#withinTimeout(
       (signal) => this.#play.canRestore(ref, installation.fingerprint, signal),
     )) throw deny('RESTORATION_NOT_CONFIRMED', 403);
     let replacement;
     if (mode === 'replace') {
-      const target = this.#repo.installation(replaceInstallation);
+      const target = await this.#repo.installation(replaceInstallation);
       const grant = target && await this.#withinTimeout(
         (signal) => this.#play.canReplace(ref, target.fingerprint, installation.fingerprint, signal),
       );
@@ -195,7 +197,7 @@ export class CommercialLab {
     const needsAcknowledgement = ENTITLED.has(purchase.state) &&
       purchase.commercialExpiresAt > this.#clock() && !purchase.acknowledged;
     if (needsAcknowledgement) {
-      this.#repo.prepareAcknowledgement(request, {
+      await this.#repo.prepareAcknowledgement(request, {
         ref, purchase, mode, replacement, now: this.#clock(), deviceLimit: this.#deviceLimit,
       });
     }
@@ -205,21 +207,22 @@ export class CommercialLab {
         purchase = checkedPurchase(await this.#withinTimeout((signal) => this.#play.read(ref, signal)));
       }
       const now = this.#clock();
-      return this.#repo.complete(request, {
+      return await this.#repo.complete(request, {
         ref, purchase, expectedEntitlement, mode, now, deviceLimit: this.#deviceLimit, replacement,
         issue: (lineage) => this.#issue(lineage, installation.fingerprint, now),
       });
     } finally {
-      if (needsAcknowledgement) this.#repo.releaseAcknowledgement(request, ref);
+      if (needsAcknowledgement) await this.#repo.releaseAcknowledgement(request, ref);
     }
   }
 
   async observeSyntheticEvent({ id, purchaseToken }) {
+    await this.#verifyRepository();
     if (!atom(id)) throw deny('EVENT_INVALID');
-    this.#repo.takeRate('lab-events', this.#clock(), 64);
+    await this.#repo.takeRate('lab-events', this.#clock(), 64);
     const ref = purchaseIndex(this.#hashKey, purchaseToken);
     return this.#serialized(ref, async () => {
-      const prior = this.#repo.event(id);
+      const prior = await this.#repo.event(id);
       if (prior) {
         if (prior.purchase_ref !== ref) throw deny('EVENT_ID_CONFLICT', 409);
         return JSON.parse(prior.result);
@@ -227,6 +230,21 @@ export class CommercialLab {
       const purchase = checkedPurchase(await this.#withinTimeout((signal) => this.#play.read(ref, signal)));
       return this.#repo.observeEvent(id, ref, purchase);
     });
+  }
+
+  async #verifyRepository() {
+    if (!await (this.#initialized ?? this.#initializeRepository())) {
+      throw deny('COMMERCIAL_STORAGE_UNAVAILABLE', 503, true);
+    }
+  }
+
+  #initializeRepository() {
+    this.#initialized = Promise.resolve(this.#repo.verifyHashKey(sha256(this.#hashKey)))
+      .then(() => true, () => {
+        this.#initialized = null;
+        return false;
+      });
+    return this.#initialized;
   }
 
   async #withinTimeout(action) {
