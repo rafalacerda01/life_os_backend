@@ -1,0 +1,12 @@
+{
+  "name": "lifeos-commercial-authority-homologation",
+  "main": "src/remote-authority-worker.mjs",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "send_metrics": false,
+  "observability": {"enabled": false},
+  "durable_objects": {"bindings": [{"name":"AUTHORITY","class_name":"CommercialAuthority"}]},
+  "migrations": [{"tag":"authority-sqlite-v1","new_sqlite_classes":["CommercialAuthority"]}]
+}

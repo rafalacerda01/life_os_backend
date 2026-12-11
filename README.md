@@ -85,3 +85,9 @@ Com as variáveis de migração configuradas para um banco autorizado, `npm run 
 O índice HMAC pressupõe segredo estável e rotacionável. Se houver necessidade de reter tokens originais para Google Play, definir armazenamento cifrado, acesso mínimo e retenção. Testar a custódia da emissão, a recuperação do HMAC e do keyset e a resposta a comprometimento antes de produção.
 
 A autorização de restauração e troca comprova somente a capacidade da fonte simulada. A posse isolada de um token de compra não prova titularidade na Google Play. Permanecem pendentes a fonte real, a custódia definitiva, a entrega RTDN real, a operação PostgreSQL distribuída e as políticas globais de abuso. Produção e rollout permanecem fechados.
+
+### Integração de autoridade e diário recuperável
+
+A porta externa da etapa 45-G usa o Worker restrito em `wrangler.authority.jsonc`. O runtime e a testemunha usam credenciais distintas. A testemunha consulta o PostgreSQL com papel de leitura, valida a identidade comercial sob o lock transacional, a marca persistida, a projeção e o vínculo da permissão de assinatura. A projeção anterior é conferida pela inversão criptograficamente vinculada dos deltas. Um timeout mantém a emissão fechada até reconsulta. Evite colocar a credencial da testemunha ou a chave ES256 no runtime comercial.
+
+O Durable Object guarda o diário confirmado e ordena a assinatura, a recuperação de comprovantes e a transferência de geração. A exportação tem encadeamento verificável a partir de checkpoint externo e proteção AES-256-GCM com chave em custódia separada. O replay usa somente o destino e permanece em recovery até a promoção operacional. A prova do protocolo em PostgreSQL TLS e workerd local exige a fixture de laboratório. A mera disponibilização do Worker não qualifica uma instalação distribuída.

@@ -4,7 +4,7 @@ import { CommercialRepository } from './commercial-repository.mjs';
 import { deny } from './domain.mjs';
 import { commercialIdentity, createPostgresPool } from './postgres-config.mjs';
 import { DecisionAuthority, validateAuthorityIdentity } from './decision-authority.mjs';
-import { commercialProjection, projectionChanges, projectionDigest } from './commercial-projection.mjs';
+import { commercialProjection, projectionChanges, projectionDigest, projectionRollbackRows } from './commercial-projection.mjs';
 import { requireAuthorityLease, requireAuthorityProvider } from './authority-port.mjs';
 
 // All adapters targeting one database use this transaction-scoped lock. It
@@ -80,7 +80,7 @@ class PostgresDriver {
     if (this.#authority && !lease) throw deny('COMMERCIAL_AUTHORITY_FENCED',503,true);
     const client = await this.#pool.connect();
     let discard = false;
-    let intent, commitAttempted = false;
+    let intent, signingIntent = null, commitAttempted = false;
     try {
       await client.query('BEGIN');
       await client.query('SET LOCAL search_path TO pg_catalog, lifeos_commercial');
@@ -107,7 +107,12 @@ class PostgresDriver {
       let step = steps.next();
       try {
         while (!step.done) {
-          const { sql, params, one, beforeIssuance, signing, localSign } = step.value;
+          const { sql, params, one, beforeIssuance, prepareIssuance, signing, localSign } = step.value;
+          if (prepareIssuance) {
+            signingIntent = prepareIssuance;
+            step = steps.next();
+            continue;
+          }
           if (beforeIssuance) {
             if (!lease) throw deny('COMMERCIAL_AUTHORITY_FENCED',503,true);
             await lease.assertCertain();
@@ -130,8 +135,9 @@ class PostgresDriver {
       if (before && decision) {
         const after = await commercialProjection(client);
         const delta = projectionChanges(before,after);
-        if (delta.length) {
-          intent = await lease.prepare(randomUUID(),projectionDigest(before),projectionDigest(after),delta,decision);
+        if (delta.length || (this.#mediatedSigning && signingIntent)) {
+          intent = await lease.prepare(randomUUID(),projectionDigest(before),projectionDigest(after),delta,decision,
+            signingIntent,this.#mediatedSigning ? projectionRollbackRows(before,delta) : undefined);
           await client.query('INSERT INTO authority_transactions VALUES ($1,$2,$3)',
             [intent.id,this.#identity.generation,intent.digest]);
         }

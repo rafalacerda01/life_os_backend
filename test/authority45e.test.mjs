@@ -160,7 +160,7 @@ async function catalog(pool) {
 test('PostgreSQL TLS authority: J01–J20 and multilínea recovery', {skip:!fixtureEnv,timeout:120000}, async(t)=>{
   const fixture=JSON.parse(fixtureEnv);
   const folder=resolve(fixture.folder);
-  assert.match(folder,/[\\/]stage45[ef][\\/]authority-lab-[a-f0-9]{12}$/);
+  assert.match(folder,/[\\/]stage45[efg][\\/]authority-lab-[a-f0-9]{12}$/);
   const source=identity(), destination=identity();
   const admin=pool(fixture.source), restored=pool(fixture.restored);
   const runtime=pool(fixture.source,true), nextRuntime=pool(fixture.restored,true);

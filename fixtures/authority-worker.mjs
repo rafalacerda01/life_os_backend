@@ -10,7 +10,7 @@ import { SyntheticPlay } from '../src/synthetic-play.mjs';
 
 const lab = JSON.parse(process.env.LIFEOS_45E_PG_LAB);
 const fixture=JSON.parse(process.env.LIFEOS_45E_WORKER);
-assert.match(lab.folder,/[\\/]stage45[ef][\\/]authority-lab-[a-f0-9]{12}$/);
+assert.match(lab.folder,/[\\/]stage45[efg][\\/]authority-lab-[a-f0-9]{12}$/);
 assert.match(lab.source.runtime,/^[a-f0-9]{60}$/);
 const authority = new DecisionAuthority({...fixture.files,journalKey:Buffer.from(fixture.files.journalKey,'hex'),
   witnessKey:Buffer.from(fixture.files.witnessKey,'hex')});

@@ -329,6 +329,7 @@ export class CommercialRepository {
           "AND attempt=? AND state='pending'", JSON.stringify({staged}), request.installation, request.idempotencyKey,
           request.attempt));
         if (changed.changes!==1) throw deny('REQUEST_LOST_AUTHORITY',409,true);
+        yield {prepareIssuance:(yield* this.#signingIntent(request,lineage,staged.issuedAt))};
         return { staged };
       }
       const outcome = {
@@ -343,6 +344,16 @@ export class CommercialRepository {
     }.bind(this),mode ?? 'receipt-response');
     if (!this.#driver.deferredIssuance) return decision;
     return decision.then((outcome)=>outcome.staged ? this.materialize(request,outcome.staged,now,issue) : outcome);
+  }
+
+  *#signingIntent(request, lineage, issuedAt) {
+    const installation = (yield this.#one('SELECT fingerprint FROM installations WHERE id=?',request.installation));
+    return {
+      lineage:{id:lineage.id,revision:lineage.revision,plan:lineage.plan,state:lineage.state,
+        commercial_expiry:lineage.commercial_expiry},
+      installation:installation?.fingerprint,issuedAt,
+      operation:{installation:request.installation,idempotencyKey:request.idempotencyKey},
+    };
   }
 
   materialize(request, staged, now, issue) {
@@ -367,14 +378,8 @@ export class CommercialRepository {
           signed = {token:binding.receipt,claims:{revision:staged.revision,
             issuedAt:staged.issuedAt,offlineExpiresAt:staged.expiry}};
         } else {
-          const installation=(yield this.#one('SELECT fingerprint FROM installations WHERE id=?',
-            request.installation));
-          signed = yield { beforeIssuance:true, signing:{
-            lineage:{id:lineage.id,revision:lineage.revision,plan:lineage.plan,state:lineage.state,
-              commercial_expiry:lineage.commercial_expiry},
-            installation:installation?.fingerprint,issuedAt:staged.issuedAt,
-            operation:{installation:request.installation,idempotencyKey:request.idempotencyKey},
-          }, localSign:()=>issue(lineage,staged.issuedAt) };
+          signed = yield {beforeIssuance:true,signing:(yield* this.#signingIntent(request,lineage,staged.issuedAt)),
+            localSign:()=>issue(lineage,staged.issuedAt) };
         }
       } catch {
         throw deny('ISSUER_UNAVAILABLE',503,true);
