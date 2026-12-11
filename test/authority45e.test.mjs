@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createIssuer, proofText, readInstallationKey, verifyAuthorization } from '../src/authority.mjs';
+import { AUTHORITY_PROTOCOL } from '../src/authority-port.mjs';
 import { commercialProjection, projectionDigest } from '../src/commercial-projection.mjs';
 import { DecisionAuthority } from '../src/decision-authority.mjs';
 import { HOUR, PACKAGE, PRODUCT, purchaseIndex, sha256 } from '../src/domain.mjs';
@@ -159,7 +160,7 @@ async function catalog(pool) {
 test('PostgreSQL TLS authority: J01–J20 and multilínea recovery', {skip:!fixtureEnv,timeout:120000}, async(t)=>{
   const fixture=JSON.parse(fixtureEnv);
   const folder=resolve(fixture.folder);
-  assert.match(folder,/[\\/]stage45e[\\/]authority-lab-[a-f0-9]{12}$/);
+  assert.match(folder,/[\\/]stage45[ef][\\/]authority-lab-[a-f0-9]{12}$/);
   const source=identity(), destination=identity();
   const admin=pool(fixture.source), restored=pool(fixture.restored);
   const runtime=pool(fixture.source,true), nextRuntime=pool(fixture.restored,true);
@@ -187,12 +188,29 @@ test('PostgreSQL TLS authority: J01–J20 and multilínea recovery', {skip:!fixt
   };
   const sourceFaults=faultPool(runtime);
   const leftRepo=new PostgresRepository({pool:sourceFaults,...source,authority});
-  const rightRepo=new PostgresRepository({pool:runtime,...source,authority:new DecisionAuthority(files)});
+  const local=new DecisionAuthority(files);
+  let mediatedSignatures=0;
+  const asyncProvider={
+    protocol:AUTHORITY_PROTOCOL,
+    inspect:(...args)=>local.inspect(...args), transition:(...args)=>local.transition(...args),
+    verifyCheckpoint:async(...args)=>local.verifyCheckpoint(...args),
+    run:(scope,resolve,action)=>local.run(scope,resolve,(lease)=>action({
+      prepare:async(...args)=>lease.prepare(...args), settle:async(...args)=>lease.settle(...args),
+      assertProjection:async(...args)=>lease.assertProjection(...args),assertCertain:async()=>lease.assertCertain(),
+      sign:async({lineage,installation,issuedAt})=>{
+        lease.assertCertain();
+        mediatedSignatures++;
+        return issuerCall(lineage,installation,issuedAt);
+      },
+    })),
+  };
+  const rightRepo=new PostgresRepository({pool:runtime,...source,authority:asyncProvider,mediatedSigning:true});
   const oldRaw=new PostgresRepository({pool:runtime,...source});
   await assert.rejects(oldRaw.verifyHashKey('no-bypass'),{code:'COMMERCIAL_STORAGE_FENCED'});
   let now=Date.now();
   const service=(repository)=>new CommercialLab({repository,play,clock:()=>now,purchaseHashKey:repeatableKey,issue:issuerCall});
-  const left=service(leftRepo),right=service(rightRepo);
+  const left=service(leftRepo);
+  const right=new CommercialLab({repository:rightRepo,play,clock:()=>now,purchaseHashKey:repeatableKey});
   const cases={};
   const confirm = (ids)=>ids.forEach((id)=>{cases[id]='PASS';});
   const sourceRows=new Map();
@@ -233,6 +251,7 @@ test('PostgreSQL TLS authority: J01–J20 and multilínea recovery', {skip:!fixt
   ]);
   assert.ok(initial.every((reply)=>reply.status===200),JSON.stringify(initial));
   assert.deepEqual(ackChecks,[true]);
+  assert.ok(mediatedSignatures>0);
   const [id1,id2]=initial.map((reply)=>reply.body.entitlementId);
   const third=await send(left,a,paths.verify,{purchaseToken:t3});
   assert.equal(third.status,200);

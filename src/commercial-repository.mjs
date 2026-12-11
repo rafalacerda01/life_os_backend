@@ -360,11 +360,22 @@ export class CommercialRepository {
           binding.expiry!==staged.expiry || now<staged.issuedAt || now>=staged.expiry) {
         throw deny('AUTHORIZATION_SUPERSEDED',409);
       }
-      this.#driver.assertIssuance();
       let signed;
       try {
-        signed = binding.receipt ? {token:binding.receipt,claims:{revision:staged.revision,
-          issuedAt:staged.issuedAt,offlineExpiresAt:staged.expiry}} : issue(lineage,staged.issuedAt);
+        if (binding.receipt) {
+          yield { beforeIssuance:true };
+          signed = {token:binding.receipt,claims:{revision:staged.revision,
+            issuedAt:staged.issuedAt,offlineExpiresAt:staged.expiry}};
+        } else {
+          const installation=(yield this.#one('SELECT fingerprint FROM installations WHERE id=?',
+            request.installation));
+          signed = yield { beforeIssuance:true, signing:{
+            lineage:{id:lineage.id,revision:lineage.revision,plan:lineage.plan,state:lineage.state,
+              commercial_expiry:lineage.commercial_expiry},
+            installation:installation?.fingerprint,issuedAt:staged.issuedAt,
+            operation:{installation:request.installation,idempotencyKey:request.idempotencyKey},
+          }, localSign:()=>issue(lineage,staged.issuedAt) };
+        }
       } catch {
         throw deny('ISSUER_UNAVAILABLE',503,true);
       }

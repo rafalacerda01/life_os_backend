@@ -4,6 +4,8 @@ import { dirname, isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { deny, sha256 } from './domain.mjs';
+import { AUTHORITY_PROTOCOL, canonical } from './authority-port.mjs';
+export { canonical } from './authority-port.mjs';
 
 const genesis = '0'.repeat(64);
 const fenced = () => deny('COMMERCIAL_AUTHORITY_FENCED', 503, true);
@@ -13,12 +15,6 @@ const same = (left, right) => Boolean(left && right && left.generation === right
 const mac = (key, body) => createHmac('sha256', key).update(body).digest('hex');
 const equalTag = (left, right) => typeof left === 'string' && /^[a-f0-9]{64}$/.test(left) &&
   timingSafeEqual(Buffer.from(left, 'hex'), Buffer.from(right, 'hex'));
-
-export function canonical(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-  return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
-}
 
 export function validateAuthorityIdentity(value) {
   if (!value || !['synthetic','homologation'].includes(value.environment) ||
@@ -33,6 +29,7 @@ const definitions = {
 };
 
 export class DecisionAuthority {
+  get protocol() { return AUTHORITY_PROTOCOL; }
   #paths;
   #journalKey;
   #witnessKey;

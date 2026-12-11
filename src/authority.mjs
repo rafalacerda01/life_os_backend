@@ -1,4 +1,4 @@
-import { createPublicKey, randomUUID, sign, verify } from 'node:crypto';
+import { createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import {
   ENTITLED, OFFLINE_MAX, PACKAGE, PLANS, PRODUCT, atom, deny, exactKeys, sha256, timestamp,
 } from './domain.mjs';
@@ -59,9 +59,12 @@ export function validProof(key, message, proof) {
 }
 
 export function createIssuer({ kid, privateKey }) {
-  if (!atom(kid, 48) || privateKey?.type !== 'private' ||
-      privateKey.asymmetricKeyType !== 'ec' ||
-      privateKey.asymmetricKeyDetails.namedCurve !== 'prime256v1') {
+  let key;
+  try { key = typeof privateKey === 'string' ? createPrivateKey(privateKey) : privateKey; }
+  catch { throw deny('ISSUER_CONFIGURATION_INVALID', 500); }
+  if (!atom(kid, 48) || key?.type !== 'private' ||
+      key.asymmetricKeyType !== 'ec' ||
+      key.asymmetricKeyDetails.namedCurve !== 'prime256v1') {
     throw deny('ISSUER_CONFIGURATION_INVALID', 500);
   }
   const header = base64url(JSON.stringify({ alg: 'ES256', typ: 'lifeos-lab+jwt', kid }));

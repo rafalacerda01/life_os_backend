@@ -43,12 +43,19 @@ Uma instalação substituída totalmente offline pode continuar usando um recibo
 
 ### Autoridade de decisão
 
-O PostgreSQL configurado exige `LIFE_OS_AUTHORITY_INSTANCE`, `LIFE_OS_AUTHORITY_JOURNAL`,
-`LIFE_OS_AUTHORITY_WITNESS`, `LIFE_OS_AUTHORITY_LOCK`, `LIFE_OS_AUTHORITY_JOURNAL_KEY` e
-`LIFE_OS_AUTHORITY_WITNESS_KEY`. Os caminhos são absolutos. As chaves de HMAC têm 32 bytes cada, independentes,
-fornecidas em hexadecimal pela custódia. O operador inicializa o diário e a testemunha exclusivamente a partir
-da projeção identificada enquanto o banco está fechado. A autoridade de laboratório aceita os ambientes
-`synthetic` e `homologation`. O procedimento de reabertura controlada aceita somente uma fixture `synthetic`.
+O PostgreSQL configurado exige uma identidade de instância em `LIFE_OS_AUTHORITY_INSTANCE`. O ambiente
+sintético pode usar `LIFE_OS_AUTHORITY_PROVIDER=local` com os caminhos absolutos `LIFE_OS_AUTHORITY_JOURNAL`,
+`LIFE_OS_AUTHORITY_WITNESS` e `LIFE_OS_AUTHORITY_LOCK`, e as chaves HMAC independentes de 32 bytes em
+`LIFE_OS_AUTHORITY_JOURNAL_KEY` e `LIFE_OS_AUTHORITY_WITNESS_KEY`. O operador inicializa diário e testemunha enquanto a emissão está fechada.
+A reabertura controlada local aceita somente uma fixture sintética.
+
+A configuração `LIFE_OS_AUTHORITY_PROVIDER=external` exige injeção explícita de um provedor que implemente
+`life-os-commercial-authority-v1`. O lease precisa verificar a projeção e a certeza, reservar e confirmar
+intenções e mediar a assinatura. A configuração de homologação recusa a autoridade local. O repositório
+aguarda o provedor e bloqueia emissão quando faltar uma garantia necessária. O contrato do comprovante
+ES256 permanece compatível. O protótipo workerd em `fixtures/authority-do` usa confirmação de commit
+sintética e exige integração explícita com o PostgreSQL e qualificação remota antes de qualquer uso operacional.
+
 
 O lock de testemunha coordena processos cooperantes durante uma operação autenticada. Cada mutação comercial
 com efeito na projeção registra intenções autenticadas e, no mesmo commit dos efeitos PostgreSQL, uma marca
@@ -57,7 +64,7 @@ confirmar ou abortar no diário. A assinatura ocorre depois da confirmação ind
 comprovantes e tokens Play brutos ficam fora do diário. Vincular a implantação à geração e à instância da
 autoridade, com migração e emissão separadas.
 
-O mecanismo atualmente qualificado usa PostgreSQL e armazenamento SQLite durável com dois processos no
+O mecanismo local qualificado usa PostgreSQL e armazenamento SQLite durável com dois processos no
 mesmo host. A fronteira independente contra perda física, capacidade sustentada e coordenação entre hosts
 continuam pendentes. A bancada limita cada tabela projetada a 5.000 registros e o diário a 20.000 entradas,
 falhando de modo conservador no limite. Prever uma autoridade compartilhada e uma estratégia de compactação

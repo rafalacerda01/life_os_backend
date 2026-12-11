@@ -5,6 +5,7 @@ import { deny } from './domain.mjs';
 import { commercialIdentity, createPostgresPool } from './postgres-config.mjs';
 import { DecisionAuthority, validateAuthorityIdentity } from './decision-authority.mjs';
 import { commercialProjection, projectionChanges, projectionDigest } from './commercial-projection.mjs';
+import { requireAuthorityLease, requireAuthorityProvider } from './authority-port.mjs';
 
 // All adapters targeting one database use this transaction-scoped lock. It
 // matches the short SQLite writer boundary and is released with COMMIT/ROLLBACK.
@@ -14,12 +15,14 @@ class PostgresDriver {
   #pool;
   #identity;
   #authority;
+  #mediatedSigning;
   #lease = new AsyncLocalStorage();
 
-  constructor(pool, identity, authority) {
+  constructor(pool, identity, authority, mediatedSigning) {
     this.#pool = pool;
     this.#identity = identity;
     this.#authority = authority;
+    this.#mediatedSigning = mediatedSigning;
   }
 
   get deferredIssuance() { return Boolean(this.#authority); }
@@ -27,14 +30,13 @@ class PostgresDriver {
   withAuthority(action) {
     if (!this.#authority) return action();
     return this.#authority.run(this.#identity, (entry) => this.#resolve(entry),
-      (lease) => this.#lease.run(lease, async () => {
+      (lease) => this.#lease.run(requireAuthorityLease(lease,this.#mediatedSigning), async () => {
         const result = await action();
-        lease.assertCertain();
+        await lease.assertCertain();
         return result;
       }));
   }
 
-  assertIssuance() { this.#lease.getStore()?.assertCertain(); }
 
   read(operation) {
     return this.#execute(operation, false);
@@ -100,12 +102,23 @@ class PostgresDriver {
       }
       await client.query("SELECT set_config('lifeos.commercial_epoch', $1, true)", [this.#identity.generation]);
       const before = lease ? await commercialProjection(client) : null;
-      if (before) lease.assertProjection(projectionDigest(before));
+      if (before) await lease.assertProjection(projectionDigest(before));
       const steps = operation();
       let step = steps.next();
       try {
         while (!step.done) {
-          const { sql, params, one } = step.value;
+          const { sql, params, one, beforeIssuance, signing, localSign } = step.value;
+          if (beforeIssuance) {
+            if (!lease) throw deny('COMMERCIAL_AUTHORITY_FENCED',503,true);
+            await lease.assertCertain();
+            let signed;
+            if (signing) {
+              try { signed = this.#mediatedSigning ? await lease.sign(signing) : localSign(); }
+              catch { throw deny('ISSUER_UNAVAILABLE',503,true); }
+            }
+            step = steps.next(signed);
+            continue;
+          }
           let position = 0;
           const statement = sql.replace(/\?/g, () => '$' + ++position);
           const result = await client.query(statement, params);
@@ -118,18 +131,18 @@ class PostgresDriver {
         const after = await commercialProjection(client);
         const delta = projectionChanges(before,after);
         if (delta.length) {
-          intent = lease.prepare(randomUUID(),projectionDigest(before),projectionDigest(after),delta,decision);
+          intent = await lease.prepare(randomUUID(),projectionDigest(before),projectionDigest(after),delta,decision);
           await client.query('INSERT INTO authority_transactions VALUES ($1,$2,$3)',
             [intent.id,this.#identity.generation,intent.digest]);
         }
       }
       commitAttempted = true;
       await client.query('COMMIT');
-      if (intent) lease.settle(intent,true);
+      if (intent) await lease.settle(intent,true);
       return step.value;
     } catch (error) {
       try { await client.query('ROLLBACK'); } catch { discard = true; }
-      if (intent && !commitAttempted && !discard) lease.settle(intent,false);
+      if (intent && !commitAttempted && !discard) await lease.settle(intent,false);
       if (error.constraint === 'bindings_lineage_id_slot_key' || error.constraint === 'commercial_binding_capacity') {
         throw deny('LAB_INSTALLATION_LIMIT', 409);
       }
@@ -148,12 +161,13 @@ export class PostgresRepository extends CommercialRepository {
   #driver;
   #guarded;
 
-  constructor({ pool, environment, generation, instance, authority }) {
+  constructor({ pool, environment, generation, instance, authority, mediatedSigning = false }) {
     if (!pool) throw deny('COMMERCIAL_DATABASE_CONFIGURATION_REQUIRED', 503);
-    if (authority && !(authority instanceof DecisionAuthority)) throw deny('COMMERCIAL_AUTHORITY_FENCED',503);
+    if (mediatedSigning && !authority) throw deny('COMMERCIAL_AUTHORITY_FENCED',503,true);
+    if (authority) requireAuthorityProvider(authority);
     const identity = authority ? validateAuthorityIdentity({environment,generation,instance}) :
       commercialIdentity(environment,generation);
-    const driver = new PostgresDriver(pool,identity,authority);
+    const driver = new PostgresDriver(pool,identity,authority,mediatedSigning);
     super(driver);
     this.#pool = pool;
     this.#driver = driver;
@@ -169,12 +183,17 @@ export class PostgresRepository extends CommercialRepository {
   }
 }
 
-export function createConfiguredRepository(env = process.env) {
+export function createConfiguredRepository(env = process.env, { authority: provider } = {}) {
   if (env.LIFE_OS_COMMERCIAL_PERSISTENCE !== 'postgresql') {
     throw deny('COMMERCIAL_POSTGRES_REQUIRED', 503);
   }
   const identity = commercialIdentity(env.LIFE_OS_COMMERCIAL_ENVIRONMENT, env.LIFE_OS_COMMERCIAL_GENERATION);
-  const authority = new DecisionAuthority({
+  const selected = env.LIFE_OS_AUTHORITY_PROVIDER ?? (identity.environment === 'synthetic' ? 'local' : '');
+  if ((selected === 'local' && identity.environment !== 'synthetic') ||
+      (!provider && selected !== 'local') || (provider && selected !== 'external')) {
+    throw deny('COMMERCIAL_AUTHORITY_PROVIDER_REQUIRED',503);
+  }
+  const authority = provider ? requireAuthorityProvider(provider) : new DecisionAuthority({
     journal:env.LIFE_OS_AUTHORITY_JOURNAL, witness:env.LIFE_OS_AUTHORITY_WITNESS, lock:env.LIFE_OS_AUTHORITY_LOCK,
     journalKey:Buffer.from(env.LIFE_OS_AUTHORITY_JOURNAL_KEY ?? '', 'hex'),
     witnessKey:Buffer.from(env.LIFE_OS_AUTHORITY_WITNESS_KEY ?? '', 'hex'),
@@ -184,5 +203,5 @@ export function createConfiguredRepository(env = process.env) {
     url: env.LIFE_OS_COMMERCIAL_DATABASE_URL,
     max: env.LIFE_OS_COMMERCIAL_POOL_MAX === undefined ? 3 : Number(env.LIFE_OS_COMMERCIAL_POOL_MAX),
   });
-  return new PostgresRepository({ pool, ...guarded, authority });
+  return new PostgresRepository({ pool, ...guarded, authority, mediatedSigning: selected === 'external' });
 }

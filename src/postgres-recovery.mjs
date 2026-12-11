@@ -3,6 +3,7 @@ import { COMMERCIAL_WRITER_LOCK } from './postgres-repository.mjs';
 import { deny } from './domain.mjs';
 import { applyProjectionChanges, commercialProjection, projectionDigest } from './commercial-projection.mjs';
 import { validateAuthorityIdentity } from './decision-authority.mjs';
+import { requireAuthorityProvider } from './authority-port.mjs';
 
 // The expected generation is rotated in protected external configuration
 // before a restored copy is reachable. This command only closes the fence.
@@ -40,7 +41,7 @@ export async function restoreCommercialAuthority(pool, {
   const refused = () => deny('COMMERCIAL_RECOVERY_FENCED',503,true);
   if (next.environment!=='synthetic' || typeof verifyPlay!=='function' || !archive?.checkpoint ||
       !/^[a-f0-9]{64}$/.test(archive.projection)) throw refused();
-  const cut = authority.verifyCheckpoint(archive.checkpoint);
+  const cut = await requireAuthorityProvider(authority).verifyCheckpoint(archive.checkpoint);
   const verifyArchive = ({committed,state})=>{
     const backedUp = committed.find((item)=>item.seq===cut.seq);
     if (cut.mode!=='ready' || cut.identity?.generation!==previous.generation || cut.identity?.instance!==previous.instance ||
